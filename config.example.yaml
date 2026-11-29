@@ -19,6 +19,9 @@ dsm:
   dsm_port: 8081
   dsm_username: "<set-me>"
   dsm_password: "<set-me>"
+  # A USB drive DSM stops listing shows as "not found" until it returns, or
+  # for this many days, after which it is removed from Home Assistant.
+  usb_forget_days: 14
 #
 collectors:
   disk:

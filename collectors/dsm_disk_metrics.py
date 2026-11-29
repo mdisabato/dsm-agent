@@ -3,6 +3,8 @@
 import json
 import logging
 import asyncio
+import os
+import time
 import aiohttp
 import psutil
 
@@ -15,6 +17,15 @@ from collectors import dsm_sensors
 # not a backup is running; reading that as disconnected made every nightly
 # backup look like the drives had dropped.
 CONNECTED_STATUSES = {"normal", "usbbackup"}
+
+# A drive DSM stops listing (cable fault, ejected, renamed) used to keep its
+# last retained state, so HA showed it connected and in use. The agent now
+# remembers every drive it has published and reports the missing ones.
+MISSING_STATUS = "not found"
+USB_STATE_FILE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "usb_state.json"
+)
+USB_FORGET_DAYS = 14  # default for dsm.usb_forget_days
 
 
 # ---------- Discovery ----------
@@ -85,6 +96,7 @@ def collect(agent):
         usb_devices = asyncio.run(_fetch_usb_devices(agent.config))
         _mark_backup_in_use(usb_devices, _busy_backup_shares(agent.config.get("dsm", {})))
         _publish_usb(agent, usb_devices)
+        _track_usb(agent, usb_devices)
     except Exception as e:
         logging.error(f"USB device collection failed: {e}")
 
@@ -228,12 +240,8 @@ async def _fetch_usb_devices(config):
 
 def _publish_usb(agent, usb_devices):
     """Publish HA discovery and state for each USB device."""
-    base_topic = agent.config["mqtt"].get("base_topic", "system-sensors/sensor")
-
     for device_id, device in usb_devices.items():
-        sanitized   = device["device_name"].replace(" ", "_").lower()
-        unique_id   = f"{agent.device}_{sanitized}"
-        state_topic = f"{base_topic}/{unique_id}/state"
+        unique_id, state_topic = _usb_ids(agent, device["device_name"])
 
         device_info = {
             "identifiers": [unique_id],
@@ -262,6 +270,12 @@ def _publish_usb(agent, usb_devices):
                 "icon":           f"mdi:{icon}",
                 **extra,
             }
+            if sensor_id != "status":
+                # Sizes have no value while the drive is missing
+                payload["availability"] = [{
+                    "topic":          state_topic,
+                    "value_template": "{{ 'offline' if value_json.status == '%s' else 'online' }}" % MISSING_STATUS,
+                }]
             agent.mqtt.publish(disc_topic, json.dumps(payload), qos=1, retain=True)
 
         # Binary sensor — connected
@@ -281,6 +295,72 @@ def _publish_usb(agent, usb_devices):
         # State payload
         agent.mqtt.publish(state_topic, json.dumps(device), qos=1, retain=True)
         logging.info(f"USB device published: {device['device_name']}")
+
+
+def _usb_ids(agent, device_name):
+    """unique_id and state topic of a USB drive, from its name."""
+    base_topic = agent.config["mqtt"].get("base_topic", "system-sensors/sensor")
+    unique_id = f"{agent.device}_{device_name.replace(' ', '_').lower()}"
+    return unique_id, f"{base_topic}/{unique_id}/state"
+
+
+def _load_usb_state():
+    try:
+        with open(USB_STATE_FILE) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        logging.error(f"Could not read {USB_STATE_FILE}: {e}")
+        return {}
+
+
+def _track_usb(agent, usb_devices):
+    """Remember the drives DSM lists; report the ones it no longer lists.
+
+    Runs only after DSM answered, so a failed fetch never marks drives missing.
+    A missing drive gets status 'not found', Connected off and its size
+    sensors unavailable. After dsm.usb_forget_days its retained discovery and
+    state are cleared, which removes the device from Home Assistant.
+    """
+    seen = _load_usb_state()
+    now = int(time.time())
+    present = set()
+    for device in usb_devices.values():
+        name = device["device_name"]
+        present.add(name)
+        seen[name] = {"last_seen": now}
+
+    forget_after = (agent.config.get("dsm", {}).get("usb_forget_days") or USB_FORGET_DAYS) * 86400
+    for name in sorted(set(seen) - present):
+        unique_id, state_topic = _usb_ids(agent, name)
+        last_seen = seen[name].get("last_seen", now)
+        if now - last_seen > forget_after:
+            for kind, sensor_id in [("sensor", s) for s in ("usage", "size", "used", "free", "status")] + [("binary_sensor", "connected")]:
+                agent.mqtt.publish(f"{agent.discovery_prefix}/{kind}/{unique_id}/{sensor_id}/config", "", qos=1, retain=True)
+            agent.mqtt.publish(state_topic, "", qos=1, retain=True)
+            del seen[name]
+            logging.warning(f"USB device {name} missing since {time.ctime(last_seen)}; removed from Home Assistant")
+            continue
+        agent.mqtt.publish(state_topic, json.dumps({
+            "device_name":      name,
+            "status":           MISSING_STATUS,
+            "is_mounted":       False,
+            "last_seen":        last_seen,
+            "percentage_used":  None,
+            "total_size_human": None,
+            "used_size_human":  None,
+            "free_size_human":  None,
+        }), qos=1, retain=True)
+        logging.warning(f"USB device not found: {name} (last seen {time.ctime(last_seen)})")
+
+    try:
+        tmp = USB_STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(seen, f, indent=1, sort_keys=True)
+        os.replace(tmp, USB_STATE_FILE)
+    except Exception as e:
+        logging.error(f"Could not write {USB_STATE_FILE}: {e}")
 
 
 # ---------- Helpers ----------

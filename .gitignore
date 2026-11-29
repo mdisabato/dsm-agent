@@ -5,6 +5,7 @@ config.yaml
 *.srl
 *.crt
 ups_state.json
+usb_state.json
 # backups and build junk
 *.pre-*
 *.orig
