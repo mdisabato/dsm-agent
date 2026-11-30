@@ -14,18 +14,24 @@ Publishes:
   state   {base_topic}/{device}/ups       retained, plus HA discovery
   events  ups.event_topic                 NOT retained: ONBATT, ONLINE, LOWBATT,
                                           FSD, COMMBAD, COMMOK, RESTORED
-  shed    each ups.shed[].topic           NOT retained, payload "shutdown",
-                                          once per outage after N s on battery
-                                          (all of them at once on LB/FSD)
+  shed    each ups.shed[] step            once per outage, when the UPS has been
+                                          on battery with battery.runtime at or
+                                          below the step's runtime_below_seconds
+                                          for ups.shed_hold_seconds straight:
+                                          "shutdown" (NOT retained) to each of its
+                                          topics, and PoE off for each power.ports
+                                          entry with off_on_shed and that shed_step.
+                                          LB/FSD fires every step at once.
 
-When mains has held for ups.restore_after_seconds after a long outage (or one
-that reached LB/FSD), it hands off to controllers.dsm_power.restore_ports(),
-which power-cycles the PoE ports of hosts that halted.
+When mains has held for ups.restore_after_seconds after an outage in which a
+step fired, it hands off to controllers.dsm_power.restore_ports(), which
+power-cycles the PoE ports of hosts that halted and switches shed ports back on.
 
-Outage start, longest stint, fired shed steps and the critical flag persist to
-ups.state_file, so an agent restart mid-outage does not reset the clock.
+Outage start, longest stint, fired steps (with their times) and the critical
+flag persist to ups.state_file, so an agent restart mid-outage carries on.
 
-The Pis keep their own upssched 20-minute timers; this does not replace them.
+The Pis run their own ups-runtime-watch service with the same thresholds; this
+does not command them.
 """
 
 import json
@@ -50,8 +56,9 @@ DEFAULTS = {
     "state_file": None,                   # default: ups_state.json next to dsm-agent.py
     "comm_fail_polls": 3,
     "restore_after_seconds": 120,         # mains must hold this long
-    "restore_min_outage_seconds": 1140,   # below this nothing was shed
-    "shed": [],                           # [{"after_seconds": 1200, "topic": "ups/ha_test/shutdown"}]
+    "shed_hold_seconds": 120,             # runtime must stay at/below a step this long
+    "shed": [],                           # [{"name": "early", "runtime_below_seconds": 1800,
+                                          #   "topics": ["ups/ha_test/shutdown"]}]
     "shed_all_on_critical": True,
 }
 
@@ -59,7 +66,8 @@ def _fresh_state():
     return {
         "on_battery_since": None,   # epoch seconds of the current battery stint
         "longest_outage": 0,        # longest stint so far in this outage (flaps)
-        "fired": [],                # shed topics already sent this outage
+        "fired": [],                # shed step names already fired this outage
+        "fired_at": {},             # step name -> epoch seconds it fired
         "critical": False,          # LB or FSD seen this outage
     }
 
@@ -79,6 +87,13 @@ def _iso(ts):
     if ts is None:
         return None
     return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone().isoformat()
+
+
+def _num(v, key):
+    try:
+        return float(v[key])
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 # ---------- NUT client ----------
@@ -204,6 +219,7 @@ class UpsMonitor(threading.Thread):
         self.fail_count = 0
         self.ol_since = None          # wall time mains came back in this outage
         self.last_state_pub = 0.0
+        self.below_since = {}         # step name -> when runtime first held at/below it
 
     # ----- persistence -----
 
@@ -261,9 +277,10 @@ class UpsMonitor(threading.Thread):
             logging.error(f"ups: NUT unreachable: {err}")
             self._event("COMMBAD", detail=str(err))
             self._publish_state(force=True)
-        # Keep shedding on schedule if the last good reading said on battery.
+        # No fresh runtime: holds neither advance nor reset. LB/FSD already
+        # seen still fires every step.
         if self.prev_flags and "OB" in self.prev_flags:
-            self._run_shed(time.time())
+            self._run_shed(time.time(), True, None)
 
     def _on_reading(self, v):
         now = time.time()
@@ -311,32 +328,54 @@ class UpsMonitor(threading.Thread):
                 self._save_state()
                 self._event(name)
 
-        self._run_shed(now)
+        self._run_shed(now, on_batt, _num(v, "battery.runtime"))
 
         changed = flags != prev
         self.prev_flags = flags
         self._publish_state(force=changed)
 
-    def _run_shed(self, now):
-        since = self.st["on_battery_since"]
-        if since is None:
+    def _run_shed(self, now, on_batt, runtime):
+        if self.st["on_battery_since"] is None:
+            self.below_since.clear()
             return
-        elapsed = now - since
+        hold = float(self.cfg["shed_hold_seconds"])
+        critical = self.st["critical"] and self.cfg["shed_all_on_critical"]
         dirty = False
         for step in self.cfg.get("shed") or []:
-            topic = step.get("topic")
-            if not topic or topic in self.st["fired"]:
+            name = step.get("name")
+            if not name or name in self.st["fired"]:
                 continue
-            due = elapsed >= float(step.get("after_seconds", 0))
-            if due or (self.st["critical"] and self.cfg["shed_all_on_critical"]):
-                reason = "critical" if not due else f"{int(elapsed)}s on battery"
-                logging.warning(f"ups: shed -> {topic} ({reason})")
-                self.agent.mqtt.publish(topic, "shutdown", qos=1, retain=False)
-                self.st["fired"].append(topic)
+            limit = float(step["runtime_below_seconds"])
+            reason = None
+            if critical:
+                reason = "critical"
+            elif on_batt and runtime is not None and runtime <= limit:
+                t0 = self.below_since.setdefault(name, now)
+                if now - t0 >= hold:
+                    reason = f"runtime {int(runtime)}s <= {int(limit)}s for {int(now - t0)}s"
+            elif not on_batt or (runtime is not None and runtime > limit):
+                self.below_since.pop(name, None)
+            if reason:
+                self._fire(step, reason, now)
                 dirty = True
-                self._event("SHED", detail=f"{topic} ({reason})")
         if dirty:
             self._save_state()
+
+    def _fire(self, step, reason, now):
+        name = step["name"]
+        topics = step.get("topics") or []
+        logging.warning(f"ups: shed step {name} ({reason}) -> {', '.join(topics) or 'no topics'}")
+        for topic in topics:
+            self.agent.mqtt.publish(topic, "shutdown", qos=1, retain=False)
+        self.st["fired"].append(name)
+        self.st["fired_at"][name] = now
+        self._event("SHED", detail=f"{name} ({reason})")
+        threading.Thread(
+            target=dsm_power.shed_ports,
+            args=(self.agent, name),
+            name=f"ups-shed-{name}",
+            daemon=True,
+        ).start()
 
     def _finish_outage(self):
         since = self.st["on_battery_since"]
@@ -345,19 +384,20 @@ class UpsMonitor(threading.Thread):
         critical = self.st["critical"]
         self._event("RESTORED", detail=f"outage {int(outage)}s critical={critical}")
 
-        if outage >= float(self.cfg["restore_min_outage_seconds"]) or critical:
+        if self.st["fired"]:
             threading.Thread(
                 target=dsm_power.restore_ports,
-                args=(self.agent, outage, critical),
+                args=(self.agent, outage, dict(self.st["fired_at"]), self.ol_since),
                 name="ups-restore",
                 daemon=True,
             ).start()
         else:
-            logging.info(f"ups: outage {int(outage)}s was short; nothing was shed, no PoE cycle")
+            logging.info(f"ups: outage {int(outage)}s fired no shed step; no PoE restore")
 
         self.st = _fresh_state()
         self._save_state()
         self.ol_since = None
+        self.below_since.clear()
 
     # ----- publishing -----
 

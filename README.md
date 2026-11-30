@@ -29,7 +29,9 @@ Monitor for Synology DSM systems. Publishes MQTT messages with Home Assistant di
 With `ups.enabled: true`, the agent polls NUT on 127.0.0.1:3493 every 5 s. During an outage it:
 
 - publishes events on `ups/ups1/event`;
-- sends `shutdown` to each `ups.shed` topic at its time on battery (all at once on low battery or forced shutdown);
+- fires each `ups.shed` step once the UPS has been on battery with `battery.runtime` at or below the step's `runtime_below_seconds` for `ups.shed_hold_seconds` (2 min) straight: it sends `shutdown` to the step's topics and turns off PoE for `power.ports` marked `off_on_shed` (the cameras). Low battery or a forced shutdown fires every step at once;
 - saves its state to `ups_state.json` so a restart mid-outage carries on.
 
-When mains has held for 2 minutes after a long outage, it power-cycles the PoE ports of hosts that halted. It only cuts a port whose link is down, or one that ran past its shutdown time plus `power.link_grace_seconds`.
+The Pis do not take commands from the agent. Each runs its own `ups-runtime-watch` service with the same thresholds (brush, frigate and scrypted at 30 min left, pixie at 8 min), and NUT's low-battery shutdown stays as their backstop.
+
+When mains has held for 2 minutes after an outage in which a step fired, it power-cycles the PoE ports of that step's hosts and switches shed ports back on. It only cuts a host port whose link is down, or one whose step fired at least `power.link_grace_seconds` before mains returned.
