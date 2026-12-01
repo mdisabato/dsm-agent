@@ -201,8 +201,10 @@ def _get_backup_status(dsm_cfg: dict):
 # Anything else ("suspend", "fail", "partial", "cancel", ...) is a run that did
 # not finish, e.g. "suspend" when the destination drive is full. While a task
 # runs, DSM reports the run in progress as its result ("backingup" during a
-# first full backup); that is not a failure either.
-BACKUP_RESULT_OK = {"done", "none", "", "backingup", "waiting", "preparing", "resuming"}
+# first full backup); that is not a failure either. "version_deleting" is the
+# task pruning old versions under its rotation policy, also not a failure.
+BACKUP_RESULT_OK = {"done", "none", "", "backingup", "waiting", "preparing", "resuming",
+                    "version_deleting"}
 
 
 def _get_backup_results(dsm_cfg: dict):
