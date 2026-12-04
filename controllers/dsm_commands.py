@@ -13,6 +13,10 @@ dsm_agent.py imports this registry and dispatches accordingly.
 
 Note: No reboot, shutdown, or package install commands — NAS availability
 is not something to risk from a dashboard button.
+
+There is no "check" (package update) command: Home Assistant's Synology DSM
+integration reports DSM and package updates itself. The old checker is in
+archive/dsm-updates.py.
 """
 
 import subprocess
@@ -22,9 +26,8 @@ from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
-# Path to dsm-updates.py — same directory as dsm_agent.py
+# Scripts live next to dsm_agent.py
 SCRIPT_DIR = "/volume1/IoTdata/dsm-agent"
-DSM_UPDATES  = os.path.join(SCRIPT_DIR, "dsm-updates.py")
 DSM_RASPBIAN = os.path.join(SCRIPT_DIR, "chk_raspbian.py")
 VENV_PYTHON  = "/volume1/@appstore/python314/bin/python3.14"
 
@@ -53,34 +56,6 @@ def _status(publish_fn, payload, status, step, message, extra=None):
 # ---------------------------------------------------------------------------
 # Handlers
 # ---------------------------------------------------------------------------
-
-def handle_check_updates(payload, publish_fn):
-    """
-    Trigger an update check by running dsm-updates.py directly.
-    Results are published to MQTT by dsm-updates.py itself.
-    Status messages bookend the run so the control plane knows it started/finished.
-    """
-    _status(publish_fn, payload, "running", "started", "Update check initiated")
-
-    try:
-        result = subprocess.run(
-            [VENV_PYTHON, DSM_UPDATES],
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-        if result.returncode == 0:
-            _status(publish_fn, payload, "success", "complete", "Update check complete")
-        else:
-            _status(publish_fn, payload, "error", "complete",
-                    f"Update check failed: {result.stderr.strip()}")
-
-    except subprocess.TimeoutExpired:
-        _status(publish_fn, payload, "error", "complete", "Update check timed out")
-    except Exception as e:
-        logger.error(f"handle_check_updates error: {e}")
-        _status(publish_fn, payload, "error", "complete", str(e))
-
 
 def handle_check_raspbian(payload, publish_fn):
     """
@@ -115,6 +90,5 @@ def handle_check_raspbian(payload, publish_fn):
 # ---------------------------------------------------------------------------
 
 COMMAND_REGISTRY = {
-    "check":           handle_check_updates,
     "check_raspbian":  handle_check_raspbian,
 }

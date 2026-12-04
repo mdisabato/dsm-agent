@@ -30,14 +30,11 @@ collectors:
     interval_seconds: 30
   docker:
     interval_seconds: 15
-  updates:
-    interval_minutes: 1440
 #
 mounts:
 #
 services:
   - dsm-agent
-  - dsm-updates
   - dsm-docker 
 #
 commands:

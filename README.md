@@ -10,10 +10,11 @@ Monitor for Synology DSM systems. Publishes MQTT messages with Home Assistant di
 | `collectors/dsm_service_metrics.py` | `systemctl is-active` for each entry in `services:` |
 | `collectors/dsm_sensors.py` | DSM Web API: scrubbing, indexing, Hyper Backup |
 | `collectors/dsm_ups.py` | UPS watcher: reads the local NUT server, publishes UPS sensors and events, sends timed shutdown messages, hands power-return to `dsm_power` |
-| `controllers/dsm_commands.py` | `check`, `check_raspbian` |
+| `controllers/dsm_commands.py` | `check_raspbian` |
 | `controllers/dsm_power.py` | PoE port control on D-Link DGS-1210 switches over SNMPv3: `poe_status`, `poe_restore_plan` (dry run), `poe_cycle` (needs `commands.allow_poe_cycle`) |
 | `dsm-docker.py` | Per-container network rates (separate service) |
-| `dsm-updates.py`, `chk_raspbian.py` | One-shot update checks, run through the command plane |
+| `chk_raspbian.py` | One-shot Raspberry Pi OS release check, run through the command plane |
+| `archive/` | Retired code, kept for reference (see `archive/README.md`) |
 | `dsm-units/` | systemd units |
 
 ## Install (homestone)
